@@ -1,0 +1,527 @@
+configMaps:
+  - name: lingarr-postproc
+    data:
+      postproc.py: |
+        import itertools
+        import json
+        import os
+        import re
+        import sys
+        import time
+        import unicodedata
+        import urllib.request
+
+        from spylls.hunspell import Dictionary
+
+        LLM_URL = os.environ.get("LLM_URL", "http://192.168.1.231:8888")
+        LLM_KEY = os.environ.get("LLM_KEY", "")
+        MODEL = os.environ.get("MODEL", "unsloth/gemma-4-26B-A4B-it-GGUF")
+        AUTO_TRIGGER = os.environ.get("AUTO_TRIGGER", "false").lower() == "true"
+        LINGARR_URL = os.environ.get("LINGARR_URL", "http://localhost:9876")
+        STATE = os.environ.get("STATE_DIR", "/state")
+        DICT_DIR = os.environ.get("DICT_DIR", os.path.join(STATE, "dict"))
+        INTERVAL = int(os.environ.get("INTERVAL_SECONDS", "300"))
+
+        HONORIFICS = {"oppa", "unnie", "eonni", "noona", "nuna", "hyung", "hyeong", "sunbae", "sunbaenim", "hoobae", "ahjussi", "ajussi",
+                      "ajumma", "ahjumma", "eomma", "omma", "appa", "halmeoni", "harabeoji", "ssi", "nim", "aigoo", "aigo", "daebak",
+                      "kimchi", "soju", "ramen", "ramyeon", "bibimbap", "tteokbokki", "makgeolli", "won", "woni", "hanbok"}
+        VOWELS = "aăâeiîou"
+        LETTERS = "abcdefghijklmnopqrstuvwxyzăâîșț"
+        DIACRITIC_VARIANTS = {"a": "ăâ", "ă": "aâ", "â": "aă", "i": "î", "î": "i", "s": "ș", "ș": "s", "t": "ț", "ț": "t"}
+        CYRILLIC = {"а": "a", "е": "e", "о": "o", "р": "pr", "с": "cs", "х": "x", "у": "yu", "к": "k", "м": "m", "т": "t", "н": "nh", "и": "i", "в": "vb"}
+        WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
+        TIMING = re.compile(r"^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}")
+
+        SCHEMA = {"type": "object", "properties": {"translations": {"type": "array", "items": {"type": "object", "properties": {
+            "position": {"type": "integer"}, "line": {"type": "string"}}, "required": ["position", "line"], "additionalProperties": False}}},
+            "required": ["translations"], "additionalProperties": False}
+
+        FIX_PROMPT = ("You fix Romanian subtitle lines. A Romanian spell checker rejected some words. Each rejected word has a list of real Romanian "
+                      "candidate words. For each rejected word, choose the candidate that fits the sentence, the speaker and the grammar. If no candidate "
+                      "fits, rewrite that part with other real Romanian words. Change nothing else in the line. Keep brackets, <i> tags, line breaks, "
+                      "names and honorifics. Return the full fixed line for every position.")
+        FORCE_NOTE = " The rejected words are wrong and must not appear in your answer."
+        RETRANSLATE_PROMPT = ("Translate each English subtitle line of a Korean drama to natural spoken Romanian with correct diacritics. Use the previous "
+                              "Romanian lines for context, speaker and gender. Do not use any word listed as forbidden. Translate sound cues inside brackets and "
+                              "keep the brackets. Keep <i> tags, line breaks, Korean names and honorifics. Return the line for every position.")
+
+        _dict = None
+
+
+        def non_latin(text):
+            return any(c.isalpha() and not unicodedata.name(c, "").startswith("LATIN") for c in text)
+
+
+        def log(message):
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), message, flush=True)
+
+
+        def dictionary():
+            global _dict
+            if _dict is None:
+                _dict = Dictionary.from_files(os.path.join(DICT_DIR, "ro_RO"))
+            return _dict
+
+
+        def lookup(word):
+            d = dictionary()
+            return d.lookup(word) or d.lookup(word.lower())
+
+
+        LOAN_SUFFIX = re.compile(r"^(.+?)-?(ul|ului|urile|uri|urilor|ele|elor|ii|ilor|a|ei)$")
+        STRUCTURE = ("[", "]", "<i>", "</i>", "♪", "\n")
+
+
+        def loanword(lower):
+            if lower in HONORIFICS:
+                return True
+            m = LOAN_SUFFIX.match(lower)
+            return bool(m) and m.group(1) in HONORIFICS
+
+
+        def same_structure(a, b):
+            return all(a.count(s) == b.count(s) for s in STRUCTURE)
+
+
+        def known(word):
+            word = word.replace("ş", "ș").replace("ţ", "ț").replace("Ş", "Ș").replace("Ţ", "Ț")
+            if lookup(word) or loanword(word.lower()):
+                return True
+            parts = [p for p in word.split("-") if p]
+            if len(parts) < 2 or not all(lookup(p) or len(p) <= 2 or p.lower() in HONORIFICS for p in parts):
+                return False
+            return sum(1 for p in parts if len(p) > 3) <= 1
+
+
+        def sentence_start(text, index):
+            before = text[:index].rstrip(" \"'„«(")
+            return not before or before[-1] in ".?!…-\n[♪:"
+
+
+        def flag_line(text, english=""):
+            clean = re.sub(r"</?[a-zA-Z][^>]*>", " ", text)
+            english_words = {w.lower() for w in WORD.findall(english)}
+            bad = []
+            for match in WORD.finditer(clean):
+                word = match.group(0)
+                lower = word.lower()
+                if non_latin(word):
+                    bad.append(word)
+                    continue
+                if loanword(lower) or all(loanword(p) for p in lower.split("-") if p):
+                    continue
+                if word[0].isupper() and (lower in english_words or not sentence_start(clean, match.start())):
+                    continue
+                if not known(word):
+                    bad.append(word)
+            return bad
+
+
+        def untranslated(text, english):
+            words = WORD.findall(re.sub(r"</?[a-zA-Z][^>]*>", " ", text))
+            if not words:
+                return False
+            english_words = {w.lower() for w in WORD.findall(english)}
+            same = sum(1 for w in words if w.lower() in english_words and not known(w))
+            return same * 2 > len(words)
+
+
+        def candidates(word):
+            w = word.lower()
+            found = set()
+
+            def keep(x):
+                if x != w and dictionary().lookup(x):
+                    found.add(x)
+
+            if non_latin(w):
+                options = [CYRILLIC.get(c, c) if non_latin(c) else c for c in w]
+                for combo in itertools.islice(itertools.product(*options), 64):
+                    keep("".join(combo))
+                return sorted(found)[:8]
+            vowel_positions = [i for i, c in enumerate(w) if c in VOWELS]
+            for n in (1, 2):
+                for positions in itertools.combinations(vowel_positions, n):
+                    for repl in itertools.product(VOWELS, repeat=n):
+                        x = list(w)
+                        for p, r in zip(positions, repl):
+                            x[p] = r
+                        keep("".join(x))
+            diacritic_positions = [i for i, c in enumerate(w) if c in DIACRITIC_VARIANTS]
+            for n in (1, 2):
+                for positions in itertools.combinations(diacritic_positions, n):
+                    for repl in itertools.product(*[DIACRITIC_VARIANTS[w[p]] for p in positions]):
+                        x = list(w)
+                        for p, r in zip(positions, repl):
+                            x[p] = r
+                        keep("".join(x))
+            for i in range(len(w) + 1):
+                for c in LETTERS:
+                    keep(w[:i] + c + w[i:])
+                    if i < len(w):
+                        keep(w[:i] + c + w[i + 1:])
+                if i < len(w):
+                    keep(w[:i] + w[i + 1:])
+            ranked = sorted(found, key=lambda x: sum(a != b for a, b in zip(x, w)) + abs(len(x) - len(w)))[:8]
+            for s in list(itertools.islice(dictionary().suggest(word), 5)):
+                if " " not in s and "-" not in s and s.islower() and s not in ranked:
+                    ranked.append(s)
+            return ranked[:10]
+
+
+        def llm(system, items):
+            body = {"model": MODEL, "temperature": 0.1, "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(items, ensure_ascii=False)}],
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "batch_translation_response", "strict": True, "schema": SCHEMA}}}
+            req = urllib.request.Request(LLM_URL + "/v1/chat/completions", data=json.dumps(body, ensure_ascii=False).encode(), method="POST",
+                                         headers={"Authorization": "Bearer " + LLM_KEY, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=900) as r:
+                d = json.loads(r.read())
+            return {x["position"]: x["line"] for x in json.loads(d["choices"][0]["message"]["content"])["translations"]}
+
+
+        def model_loaded():
+            req = urllib.request.Request(LLM_URL + "/v1/models", headers={"Authorization": "Bearer " + LLM_KEY})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    models = json.loads(r.read()).get("data", [])
+            except Exception:
+                return False
+            return any(m.get("id") == MODEL and m.get("loaded") for m in models)
+
+
+        def fix_lines(ro, en):
+            flagged = {i: flag_line(ro[i], en[i]) for i in range(len(ro))}
+            flagged = {i: w for i, w in flagged.items() if w}
+            start = len(flagged)
+            to_translate = {i for i, words in flagged.items()
+                            if untranslated(ro[i], en[i]) or any(non_latin(w) and not candidates(w) for w in words)}
+            for rnd in range(3):
+                pending = {i: w for i, w in flagged.items() if i not in to_translate}
+                if not pending:
+                    break
+                items = [{"position": i + 1, "english": en[i], "previous_lines": ro[max(0, i - 2):i], "line": ro[i],
+                          "rejected": {w: candidates(w) for w in words}} for i, words in pending.items()]
+                result = llm(FIX_PROMPT + (FORCE_NOTE if rnd else ""), items)
+                for i in pending:
+                    new = result.get(i + 1)
+                    if new and same_structure(new, ro[i]):
+                        ro[i] = new
+                flagged = {i: flag_line(ro[i], en[i]) for i in flagged}
+                flagged = {i: w for i, w in flagged.items() if w}
+            for attempt in range(2):
+                if not flagged:
+                    break
+                items = [{"position": i + 1, "english": en[i], "previous_lines": ro[max(0, i - 2):i], "forbidden": words}
+                         for i, words in flagged.items()]
+                result = llm(RETRANSLATE_PROMPT, items)
+                for i in list(flagged):
+                    new = result.get(i + 1)
+                    if new and same_structure(new, en[i]) and not flag_line(new, en[i]):
+                        ro[i] = new
+                        del flagged[i]
+            return start, flagged
+
+
+        def parse_srt(text):
+            blocks = []
+            for raw in re.split(r"\r?\n\s*\r?\n", text.strip("﻿\r\n ")):
+                lines = raw.splitlines()
+                t = next((k for k, l in enumerate(lines) if TIMING.match(l.strip())), None)
+                if t is None:
+                    continue
+                blocks.append({"head": lines[:t + 1], "text": "\n".join(lines[t + 1:])})
+            return blocks
+
+
+        def timings(blocks):
+            return [b["head"][-1].strip().replace(".", ",") for b in blocks]
+
+
+        def process(path, en_path):
+            if not os.path.exists(path) or not os.path.exists(en_path):
+                return "skip: file missing"
+            if not path.lower().endswith(".srt"):
+                return "skip: not an SRT file"
+            ro_blocks = parse_srt(open(path, encoding="utf-8-sig").read())
+            en_blocks = parse_srt(open(en_path, encoding="utf-8-sig", errors="replace").read())
+            if not ro_blocks or timings(ro_blocks) != timings(en_blocks):
+                return "skip: timings differ from the source subtitle"
+            ro = [b["text"] for b in ro_blocks]
+            start, left = fix_lines(ro, [b["text"] for b in en_blocks])
+            if start:
+                for b, text in zip(ro_blocks, ro):
+                    b["text"] = text
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write("\n\n".join("\n".join(b["head"] + [b["text"]]) for b in ro_blocks) + "\n")
+                os.replace(tmp, path)
+            remaining = "; ".join(f"{i + 1}: {', '.join(w)}" for i, w in sorted(left.items()))
+            return f"flagged {start}, fixed {start - len(left)}, left {len(left)}" + (f" ({remaining})" if left else "")
+
+
+        def load_state():
+            path = os.path.join(STATE, "processed.json")
+            if os.path.exists(path):
+                return json.load(open(path))
+            return {}
+
+
+        def save_state(state):
+            path = os.path.join(STATE, "processed.json")
+            with open(path + ".tmp", "w") as f:
+                json.dump(state, f)
+            os.replace(path + ".tmp", path)
+
+
+        def lingarr_outputs(pages=3, page_size=100):
+            outputs = []
+            for page in range(1, pages + 1):
+                url = (f"{LINGARR_URL}/api/translationrequest/requests?orderBy=CompletedAt&ascending=true"
+                       f"&pageSize={page_size}&pageNumber={page}")
+                with urllib.request.urlopen(url, timeout=30) as r:
+                    items = json.loads(r.read()).get("items", [])
+                for item in items:
+                    if item.get("status") == "Completed" and item.get("translatedSubtitle") and item.get("subtitleToTranslate"):
+                        outputs.append((str(item["id"]), item["translatedSubtitle"], item["subtitleToTranslate"]))
+                if len(items) < page_size:
+                    break
+            return outputs
+
+
+        def lingarr_busy():
+            with urllib.request.urlopen(LINGARR_URL + "/api/translationrequest/active", timeout=30) as r:
+                return len(json.loads(r.read())) > 0
+
+
+        def main():
+            state = load_state()
+            while True:
+                loaded = model_loaded()
+                if loaded and AUTO_TRIGGER:
+                    try:
+                        urllib.request.urlopen(LINGARR_URL + "/api/schedule/job/automation", timeout=30).read()
+                        log("triggered Lingarr automation")
+                    except Exception as e:
+                        log(f"trigger failed: {e}")
+                if loaded:
+                    try:
+                        outputs = lingarr_outputs()
+                    except Exception as e:
+                        outputs = []
+                        log(f"Lingarr request list failed: {e}")
+                    for request_id, path, en_path in outputs:
+                        if request_id in state:
+                            continue
+                        try:
+                            if lingarr_busy():
+                                log("Lingarr has translations in flight, waiting")
+                                break
+                        except Exception as e:
+                            log(f"Lingarr active check failed: {e}")
+                            break
+                        try:
+                            log(f"{path}: {process(path, en_path)}")
+                            state[request_id] = path
+                            save_state(state)
+                        except Exception as e:
+                            log(f"{path}: error {e}")
+                        if not model_loaded():
+                            break
+                time.sleep(INTERVAL)
+
+
+        if __name__ == "__main__":
+            if len(sys.argv) == 3:
+                log(f"{sys.argv[1]}: {process(sys.argv[1], sys.argv[2])}")
+            else:
+                main()
+
+deployment:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    maxSurge: 1
+    maxUnavailable: 0
+  containers:
+    - name: lingarr
+      image:
+        repository: ghcr.io/lingarr-translate/lingarr
+        tag: 1.5.0
+      ports:
+        - name: http
+          containerPort: 9876
+      env:
+        - name: ASPNETCORE_URLS
+          value: http://+:9876
+        - name: TZ
+          value: Europe/Bucharest
+        - name: DB_CONNECTION
+          value: sqlite
+        - name: MAX_CONCURRENT_JOBS
+          value: "1"
+        - name: AUTH_ENABLED
+          value: "false"
+        - name: SERVICE_TYPE
+          value: localai
+        - name: LOCAL_AI_ENDPOINT
+          value: http://192.168.1.231:8888/v1/chat/completions
+        - name: LOCAL_AI_MODEL
+          value: unsloth/gemma-4-26B-A4B-it-GGUF
+        - name: LOCAL_AI_API_KEY
+          value: sk-unsloth-f82aecb501dad359b31069c6dd810698
+        - name: USE_BATCH_TRANSLATION
+          value: "true"
+        - name: SOURCE_LANGUAGES
+          value: '[{"name":"English","code":"en"}]'
+        - name: TARGET_LANGUAGES
+          value: '[{"name":"Romanian","code":"ro"}]'
+        - name: AI_PROMPT
+          value: >-
+            Translate subtitles of a Korean drama from {sourceLanguage} to {targetLanguage}.
+            Use natural spoken Romanian with correct diacritics (ă â î ș ț).
+            Keep pronouns, gender and formality consistent across lines; use earlier lines to resolve who is speaking.
+            Translate sound and music cues inside brackets and keep the brackets, e.g. [door creaks] → [ușa scârțâie].
+            Keep Korean names and honorifics (oppa, unnie, sunbae) as written. Return every line.
+        - name: SONARR_URL
+          value: http://service.sonarr-low-res.svc.cluster.local
+        - name: SONARR_API_KEY
+          value: "@vault(secrets/data/sonarr low_api_key | SNRL_KEY)"
+        - name: RADARR_URL
+          value: http://service.radarr-low-res.svc.cluster.local
+        - name: RADARR_API_KEY
+          value: "@vault(secrets/data/radarr low_api_key | RDRL_KEY)"
+      resources:
+        requests:
+          cpu: 0m
+          memory: 0Mi
+        limits:
+          cpu: 2000m
+          memory: 1024Mi
+      volumeMounts:
+        - name: config
+          mountPath: /app/config
+          subPath: lingarr
+        - name: storage
+          mountPath: /downloads
+          subPath: media/downloads
+    - name: postproc
+      image:
+        repository: python
+        tag: 3.13-slim
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          [ -x /state/venv/bin/python ] || python -m venv /state/venv
+          /state/venv/bin/python -c "import spylls" 2>/dev/null || /state/venv/bin/pip install -q spylls
+          mkdir -p /state/dict
+          for f in ro_RO.dic ro_RO.aff; do
+            [ -s /state/dict/$f ] || python -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
+              https://raw.githubusercontent.com/LibreOffice/dictionaries/master/ro/$f /state/dict/$f
+          done
+          exec /state/venv/bin/python -u /etc/postproc/postproc.py
+      env:
+        - name: TZ
+          value: Europe/Bucharest
+        - name: LLM_URL
+          value: http://192.168.1.231:8888
+        - name: LLM_KEY
+          value: sk-unsloth-f82aecb501dad359b31069c6dd810698
+        - name: MODEL
+          value: unsloth/gemma-4-26B-A4B-it-GGUF
+        - name: AUTO_TRIGGER
+          value: "false"
+        - name: STATE_DIR
+          value: /state
+      resources:
+        requests:
+          cpu: 0m
+          memory: 0Mi
+        limits:
+          cpu: 1000m
+          memory: 1024Mi
+      volumeMounts:
+        - name: config
+          mountPath: /state
+          subPath: postproc
+        - name: storage
+          mountPath: /downloads
+          subPath: media/downloads
+        - name: postproc
+          mountPath: /etc/postproc/postproc.py
+          subPath: postproc.py
+  volumes:
+    - name: config
+      type: pvc
+      typeName: config-pvc
+    - name: storage
+      type: pvc
+      typeName: storage-pvc
+    - name: postproc
+      type: configMap
+      typeName: lingarr-postproc
+
+ingresses:
+  - name: ingress
+    annotations:
+      nginx.ingress.kubernetes.io/auth-url: https://lng.@vault(secrets/data/domain main | DOMAIN_NAME)/oauth2/auth
+      nginx.ingress.kubernetes.io/auth-signin: https://lng.@vault(secrets/data/domain main | DOMAIN_NAME)/oauth2/start?rd=$escaped_request_uri
+    tls:
+      secretName: tls-secret
+    hosts:
+      - host: lng.@vault(secrets/data/domain main | DOMAIN_NAME)
+        paths:
+          - path: "/"
+            pathType: Prefix
+            serviceName: service
+            servicePort: http
+  - name: oauth2-ingress
+    tls:
+      secretName: tls-secret
+    hosts:
+      - host: lng.@vault(secrets/data/domain main | DOMAIN_NAME)
+        paths:
+          - path: /oauth2
+            pathType: Prefix
+            serviceName: oauth2-service
+            servicePort: 80
+
+pvcs:
+  - name: config-pvc
+    storageClassName: longhorn
+    role: config
+    accessModes:
+      - ReadWriteOnce
+    size: 1Gi
+  - name: storage-pvc
+    storageClassName: local-path-persistent
+    accessModes:
+      - ReadWriteOnce
+    size: 1Gi
+    volumeMode: Filesystem
+
+services:
+  - name: service
+    type: ClusterIP
+    ports:
+      - name: http
+        protocol: TCP
+        port: 80
+        targetPort: 9876
+  - name: oauth2-service
+    type: ExternalName
+    externalName: service.oauth2-proxy.svc.cluster.local
+    ports:
+      - name: http
+        protocol: TCP
+        port: 80
+
+vaultSecrets:
+  - name: tls-secret
+    type: kubernetes.io/tls
+    path: secrets/certificates
+    templates:
+      tls.crt: "{% .Secrets.tls_crt %}"
+      tls.key: "{% .Secrets.tls_key %}"
