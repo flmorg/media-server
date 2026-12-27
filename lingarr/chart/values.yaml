@@ -57,7 +57,9 @@ deployment:
         - name: LOCAL_AI_ENDPOINT
           value: http://192.168.1.231:8888/v1/chat/completions
         - name: LOCAL_AI_MODEL
-          value: unsloth/gemma-4-26B-A4B-it-qat-GGUF
+          value: tencent/Hy-MT3-30B-A3B-GGUF:Hy-MT3-30B-A3B-IQ2
+        - name: PROOFREAD_MODEL
+          value: unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL
         - name: LOCAL_AI_API_KEY
           value: sk-unsloth-f82aecb501dad359b31069c6dd810698
         - name: USE_BATCH_TRANSLATION
