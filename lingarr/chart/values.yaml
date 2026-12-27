@@ -20,6 +20,8 @@ deployment:
             [ -s /app/config/dictionaries/$f ] || python -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
               https://raw.githubusercontent.com/LibreOffice/dictionaries/master/ro/$f /app/config/dictionaries/$f
           done
+          [ -s /app/config/dictionaries/ro_RO.txt ] || python -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
+            https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/ro/ro_50k.txt /app/config/dictionaries/ro_RO.txt
       resources:
         requests:
           cpu: 0m
@@ -84,7 +86,7 @@ deployment:
           value: >-
             oppa unnie eonni noona nuna hyung hyeong sunbae sunbaenim hoobae ahjussi ajussi ajumma ahjumma
             eomma omma appa halmeoni harabeoji ssi nim aigoo aigo daebak kimchi soju ramen ramyeon bibimbap
-            tteokbokki makgeolli won woni hanbok
+            tteokbokki makgeolli won woni hanbok jiaozi baozi hotpot litchi tremella
         - name: SONARR_URL
           value: http://service.sonarr-low-res.svc.cluster.local
         - name: SONARR_API_KEY
