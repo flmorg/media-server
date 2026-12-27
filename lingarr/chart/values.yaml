@@ -55,7 +55,7 @@ deployment:
         - name: LOCAL_AI_ENDPOINT
           value: http://192.168.1.231:8888/v1/chat/completions
         - name: LOCAL_AI_MODEL
-          value: unsloth/gemma-4-26B-A4B-it-GGUF
+          value: unsloth/gemma-4-26B-A4B-it-qat-GGUF
         - name: LOCAL_AI_API_KEY
           value: sk-unsloth-f82aecb501dad359b31069c6dd810698
         - name: USE_BATCH_TRANSLATION
@@ -72,6 +72,7 @@ deployment:
             Keep pronouns, gender and formality consistent across lines; use earlier lines to resolve who is speaking.
             Translate sound and music cues inside brackets and keep the brackets, e.g. [door creaks] → [ușa scârțâie].
             Keep character names as written in the source and keep Korean honorifics (oppa, unnie, sunbae) and Chinese terms of address (gege, jiejie, shifu, laoshi, xiao) as written.
+            Some lines are on-screen text in capital letters. Translate them in normal sentence case, not in capitals.
             Return every line.
         - name: PROOFREAD_MODE
           value: dictionary
